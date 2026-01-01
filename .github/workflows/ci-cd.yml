@@ -1,0 +1,334 @@
+name: CI CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  test-and-push-docker-images:
+    runs-on: ubuntu-22.04
+    env:
+      DB_URL: ${{ secrets.DB_URL }}
+      DB_USER: ${{ secrets.DB_USER }}
+      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up JDK 17
+        uses: actions/setup-java@v3
+        with:
+          java-version: 17
+          distribution: temurin
+      
+      - name: Backend build & test
+        run: |
+          cd backend-springboot
+          ./mvnw clean test
+      
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: 20
+      
+      - name: Frontend install & build
+        run: |
+          cd frontend-react
+          npm ci
+          npm run build
+      
+      - name: Build Docker images
+        run: |
+          docker build --platform linux/amd64 -t frontend ./frontend-react
+          docker build --platform linux/amd64 -t backend ./backend-springboot
+      
+      - name: Log in to DockerHub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      
+      - name: Push Docker images
+        run: |
+          docker tag frontend tachyonk/expense-tracker-frontend-backend:frontend-latest
+          docker tag frontend tachyonk/expense-tracker-frontend-backend:frontend-${{ github.sha }}
+          docker push tachyonk/expense-tracker-frontend-backend:frontend-latest
+          docker push tachyonk/expense-tracker-frontend-backend:frontend-${{ github.sha }}
+          
+          docker tag backend tachyonk/expense-tracker-frontend-backend:backend-latest
+          docker tag backend tachyonk/expense-tracker-frontend-backend:backend-${{ github.sha }}
+          docker push tachyonk/expense-tracker-frontend-backend:backend-latest
+          docker push tachyonk/expense-tracker-frontend-backend:backend-${{ github.sha }}
+
+  terraform-deploy:
+    runs-on: ubuntu-22.04
+    needs: test-and-push-docker-images
+    if: contains(github.event.head_commit.message, '[terraform]') || contains(github.event.head_commit.message, '[infrastructure]')
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.6.0
+      
+      - name: Terraform Init
+        run: terraform init
+        working-directory: ./terraform
+      
+      - name: Terraform Plan
+        run: terraform plan
+        working-directory: ./terraform
+      
+      - name: Terraform Apply
+        run: terraform apply -auto-approve
+        working-directory: ./terraform
+
+  update-launch-template:
+    runs-on: ubuntu-22.04
+    needs: test-and-push-docker-images
+    if: |
+      !contains(github.event.head_commit.message, '[skip-update]') &&
+      !contains(github.event.head_commit.message, '[terraform]') &&
+      !contains(github.event.head_commit.message, '[infrastructure]')
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: eu-central-1
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Configure AWS CLI
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Get current Launch Template
+        id: get_lt
+        run: |
+          LT_ID=$(aws ec2 describe-launch-templates \
+            --filters "Name=tag:Name,Values=web-launch-template" \
+            --region ${{ env.AWS_REGION }} \
+            --query 'LaunchTemplates[0].LaunchTemplateId' \
+            --output text)
+          
+          if [ -z "$LT_ID" ] || [ "$LT_ID" == "None" ]; then
+            echo "ERROR: Launch Template not found"
+            exit 1
+          fi
+          
+          echo "lt_id=$LT_ID" >> $GITHUB_OUTPUT
+      
+      - name: Create new Launch Template version
+        id: update_lt
+        run: |
+          # Generate user-data script with updated Docker images
+          USER_DATA=$(cat <<'EOF'
+          #!/bin/bash
+          set -e
+          exec > >(tee /var/log/user-data.log)
+          exec 2>&1
+          
+          echo "Starting user-data script at $(date)"
+          
+          # System setup
+          yum update -y
+          yum install -y docker aws-cli
+          systemctl start docker
+          systemctl enable docker
+          usermod -a -G docker ec2-user
+          sleep 5
+          
+          # Fetch secrets from SSM Parameter Store
+          DOCKER_USERNAME=$(aws ssm get-parameter --name "/docker/username" --query Parameter.Value --output text)
+          DOCKER_PASSWORD=$(aws ssm get-parameter --name "/docker/password" --with-decryption --query Parameter.Value --output text)
+          DB_URL=$(aws ssm get-parameter --name "/expense-tracker/db_url" --with-decryption --query Parameter.Value --output text)
+          DB_USER=$(aws ssm get-parameter --name "/expense-tracker/db_user" --with-decryption --query Parameter.Value --output text)
+          DB_PASSWORD=$(aws ssm get-parameter --name "/expense-tracker/db_password" --with-decryption --query Parameter.Value --output text)
+          
+          # Docker login
+          echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+          
+          # Pull Docker images
+          docker pull tachyonk/expense-tracker-frontend-backend:frontend-latest
+          docker pull tachyonk/expense-tracker-frontend-backend:backend-latest
+          
+          # Cleanup old containers
+          docker stop frontend backend 2>/dev/null || true
+          docker rm frontend backend 2>/dev/null || true
+          docker network create app-network 2>/dev/null || true
+          
+          # Start backend container
+          docker run -d \
+            --name backend \
+            --restart unless-stopped \
+            --network app-network \
+            -e DB_URL="$DB_URL" \
+            -e DB_USER="$DB_USER" \
+            -e DB_PASSWORD="$DB_PASSWORD" \
+            tachyonk/expense-tracker-frontend-backend:backend-latest
+          
+          # Start frontend container
+          docker run -d \
+            --name frontend \
+            --restart unless-stopped \
+            --network app-network \
+            -p 80:80 \
+            tachyonk/expense-tracker-frontend-backend:frontend-latest
+          
+          # Configure log rotation
+          cat > /etc/logrotate.d/docker-containers <<'LOGROTATE'
+          /var/lib/docker/containers/*/*.log {
+            rotate 7
+            daily
+            compress
+            missingok
+            delaycompress
+            copytruncate
+          }
+          LOGROTATE
+          
+          echo "User-data script completed successfully at $(date)"
+          EOF
+          )
+          
+          # Encode user-data in base64
+          USER_DATA_BASE64=$(echo "$USER_DATA" | base64 -w 0)
+          
+          # Create new Launch Template version
+          NEW_VERSION=$(aws ec2 create-launch-template-version \
+            --launch-template-id ${{ steps.get_lt.outputs.lt_id }} \
+            --region ${{ env.AWS_REGION }} \
+            --source-version '$Latest' \
+            --launch-template-data "{\"UserData\":\"$USER_DATA_BASE64\"}" \
+            --query 'LaunchTemplateVersion.VersionNumber' \
+            --output text)
+          
+          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
+      
+      - name: Set new version as default
+        run: |
+          aws ec2 modify-launch-template \
+            --launch-template-id ${{ steps.get_lt.outputs.lt_id }} \
+            --region ${{ env.AWS_REGION }} \
+            --default-version ${{ steps.update_lt.outputs.new_version }}
+      
+      - name: Find Auto Scaling Group
+        id: find_asg
+        run: |
+          # Primary: Search by exact name
+          ASG_NAME=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names web-asg \
+            --region ${{ env.AWS_REGION }} \
+            --query 'AutoScalingGroups[0].AutoScalingGroupName' \
+            --output text 2>/dev/null || echo "None")
+          
+          if [ "$ASG_NAME" != "None" ] && [ -n "$ASG_NAME" ]; then
+            echo "asg_name=$ASG_NAME" >> $GITHUB_OUTPUT
+            echo "asg_exists=true" >> $GITHUB_OUTPUT
+          else
+            # Fallback: Search by instance tag
+            ASG_NAME=$(aws autoscaling describe-auto-scaling-groups \
+              --region ${{ env.AWS_REGION }} \
+              --query 'AutoScalingGroups[?Tags[?Key==`Name` && Value==`web-asg-instance`]] | [0].AutoScalingGroupName' \
+              --output text 2>/dev/null || echo "None")
+            
+            if [ "$ASG_NAME" != "None" ] && [ -n "$ASG_NAME" ]; then
+              echo "asg_name=$ASG_NAME" >> $GITHUB_OUTPUT
+              echo "asg_exists=true" >> $GITHUB_OUTPUT
+            else
+              echo "asg_exists=false" >> $GITHUB_OUTPUT
+              echo "WARNING: No Auto Scaling Group found. Run deployment with [terraform] flag."
+            fi
+          fi
+      
+      - name: Check for active instance refresh
+        if: steps.find_asg.outputs.asg_exists == 'true'
+        id: check_refresh
+        run: |
+          ASG_NAME="${{ steps.find_asg.outputs.asg_name }}"
+          
+          EXISTING_REFRESH=$(aws autoscaling describe-instance-refreshes \
+            --auto-scaling-group-name "$ASG_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --query 'InstanceRefreshes[?Status==`InProgress` || Status==`Pending`] | [0]' \
+            --output json)
+          
+          if [ "$EXISTING_REFRESH" != "null" ]; then
+            echo "has_active_refresh=true" >> $GITHUB_OUTPUT
+            echo "WARNING: Instance refresh already in progress - skipping"
+          else
+            echo "has_active_refresh=false" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Trigger instance refresh
+        if: steps.find_asg.outputs.asg_exists == 'true' && steps.check_refresh.outputs.has_active_refresh == 'false'
+        id: instance_refresh
+        continue-on-error: true
+        run: |
+          ASG_NAME="${{ steps.find_asg.outputs.asg_name }}"
+          
+          # Validate ASG capacity for safe refresh
+          ASG_INFO=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$ASG_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --output json)
+          
+          CURRENT_INSTANCES=$(echo "$ASG_INFO" | jq -r '.AutoScalingGroups[0].Instances | length')
+          
+          if [ "$CURRENT_INSTANCES" -lt 2 ]; then
+            echo "WARNING: Only $CURRENT_INSTANCES instance(s) - refresh may cause downtime"
+          fi
+          
+          # Start instance refresh with rolling deployment strategy
+          REFRESH_OUTPUT=$(aws autoscaling start-instance-refresh \
+            --auto-scaling-group-name "$ASG_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --preferences '{ 
+              "MinHealthyPercentage": 50, 
+              "InstanceWarmup": 300, 
+              "CheckpointPercentages": [50, 100], 
+              "CheckpointDelay": 300 
+            }' \
+            --output json 2>&1)
+          
+          if [ $? -eq 0 ]; then
+            REFRESH_ID=$(echo "$REFRESH_OUTPUT" | jq -r '.InstanceRefreshId')
+            echo "refresh_started=true" >> $GITHUB_OUTPUT
+            echo "refresh_id=$REFRESH_ID" >> $GITHUB_OUTPUT
+          else
+            echo "refresh_started=false" >> $GITHUB_OUTPUT
+            echo "ERROR: Failed to start instance refresh"
+            echo "$REFRESH_OUTPUT"
+            exit 1
+          fi
+      
+      - name: Display deployment summary
+        if: always()
+        run: |
+          echo "=========================================="
+          echo "Deployment Summary"
+          echo "=========================================="
+          echo "Launch Template: ${{ steps.get_lt.outputs.lt_id }}"
+          echo "New Version: ${{ steps.update_lt.outputs.new_version }}"
+          echo "Commit SHA: ${{ github.sha }}"
+          echo "=========================================="
+          
+          if [ "${{ steps.find_asg.outputs.asg_exists }}" != "true" ]; then
+            echo "STATUS: Launch Template updated, but no ASG found"
+            echo "ACTION: Deploy infrastructure with [terraform] flag"
+          elif [ "${{ steps.check_refresh.outputs.has_active_refresh }}" == "true" ]; then
+            echo "STATUS: Refresh skipped - another refresh in progress"
+          elif [ "${{ steps.instance_refresh.outputs.refresh_started }}" == "true" ]; then
+            echo "STATUS: Instance refresh initiated"
+            echo "Refresh ID: ${{ steps.instance_refresh.outputs.refresh_id }}"
+          else
+            echo "STATUS: Launch Template updated (manual refresh required)"
+          fi
+          
+          echo "=========================================="
